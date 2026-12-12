@@ -1,0 +1,5 @@
+hardware,device,model,resolution,megapixels,steps,latency_sec,sec_per_megapixel,process_ram_gb,est_energy_wh
+"CPU (AMD64 Family 26 Model 104 Stepping 0, AuthenticAMD)",cpu,stabilityai/sd-turbo,384x384,0.147,1,5.04,34.31,5.64,0.0392
+"CPU (AMD64 Family 26 Model 104 Stepping 0, AuthenticAMD)",cpu,stabilityai/sd-turbo,512x512,0.262,1,8.52,32.5,6.0,0.0662
+"CPU (AMD64 Family 26 Model 104 Stepping 0, AuthenticAMD)",cpu,stabilityai/sd-turbo,512x512,0.262,2,11.11,42.41,6.0,0.0864
+"CPU (AMD64 Family 26 Model 104 Stepping 0, AuthenticAMD)",cpu,stabilityai/sd-turbo,512x512,0.262,4,16.12,61.52,6.0,0.1254

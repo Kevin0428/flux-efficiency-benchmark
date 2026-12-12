@@ -1,6 +1,7 @@
 torch
-diffusers>=0.38.0
+diffusers
 transformers
 accelerate
 pandas
 matplotlib
+psutil

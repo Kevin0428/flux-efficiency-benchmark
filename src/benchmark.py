@@ -1,56 +1,59 @@
-import time
 import os
+import time
+import platform
+import psutil
 import torch
 import pandas as pd
-from diffusers import Flux2KleinPipeline
+from diffusers import AutoPipelineForText2Image
 
 
-def estimate_energy_wh(duration_sec: float, gpu_tdp_watts: float = 70.0) -> float:
-    """
-    Schätzt den Energieverbrauch in Wattstunden (Wh) anhand der Laufzeit
-    und der typischen Leistungsaufnahme (TDP) der GPU (z. B. ~70W bei NVIDIA T4).
-    """
-    return (gpu_tdp_watts * duration_sec) / 3600.0
+def get_device_info():
+    """Erkennt automatisch die verfügbare Hardware (CUDA, Apple Silicon MPS oder CPU)."""
+    if torch.cuda.is_available():
+        return "cuda", torch.float16, torch.cuda.get_device_name(0), 70.0
+    elif torch.backends.mps.is_available():
+        return "mps", torch.float16, f"Apple Silicon ({platform.processor()})", 25.0
+    else:
+        cpu_name = platform.processor() or "Laptop CPU"
+        return "cpu", torch.float32, f"CPU ({cpu_name})", 28.0
+
+
+def estimate_energy_wh(duration_sec: float, tdp_watts: float) -> float:
+    """Schätzt den Energieverbrauch in Wattstunden (Wh) aus Laufzeit und typischer Leistungsaufnahme."""
+    return (tdp_watts * duration_sec) / 3600.0
 
 
 def run_benchmark():
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "Keine GPU gefunden! Bitte führe dieses Skript in Google Colab mit aktivierter GPU aus."
-        )
+    device, dtype, hw_name, tdp_watts = get_device_info()
+    print(f"Starte lokalen Benchmark auf: {hw_name} [Device: {device}]")
 
-    gpu_name = torch.cuda.get_device_name(0)
-    print(f"Starte Benchmark auf GPU: {gpu_name}")
+    # Kompaktes, schnelles Diffusionsmodell (~2.4 GB, ideal für lokale Tests)
+    model_id = "stabilityai/sd-turbo"
+    print(f"Lade Modell '{model_id}' (beim ersten Mal wird es heruntergeladen)...")
 
-    # Kompaktes Open-Weight-Modell von Black Forest Labs (Apache 2.0 Lizenz)
-    model_id = "black-forest-labs/FLUX.2-klein-4B"
-    print(f"Lade Modell {model_id}...")
+    pipe = AutoPipelineForText2Image.from_pretrained(model_id, torch_dtype=dtype)
+    pipe = pipe.to(device)
 
-    pipe = Flux2KleinPipeline.from_pretrained(
-        model_id,
-        torch_dtype=torch.bfloat16,
-    )
-    # Offloading verhindert Speicherengpässe auf der kostenlosen 16GB Colab-GPU
-    pipe.enable_model_cpu_offload()
+    prompt = "An autonomous solar-powered robot exploring the Black Forest, detailed, natural light"
 
-    prompt = "A sleek autonomous solar-powered robot exploring the Black Forest, photorealistic, 4k"
-
-    # Verschiedene Konfigurationen testen (Auflösung & Steps)
+    # Verschiedene System-Konfigurationen (Auflösung & Denoising-Steps)
     configs = [
+        {"width": 384, "height": 384, "steps": 1},
+        {"width": 512, "height": 512, "steps": 1},
         {"width": 512, "height": 512, "steps": 2},
         {"width": 512, "height": 512, "steps": 4},
-        {"width": 768, "height": 768, "steps": 4},
-        {"width": 1024, "height": 1024, "steps": 4},
     ]
 
-    # Kurzer Warmup-Lauf, damit CUDA-Initialisierung die erste Messung nicht verfälscht
-    print("Führe Warmup-Lauf durch...")
+    os.makedirs("results/samples", exist_ok=True)
+    process = psutil.Process(os.getpid())
+
+    print("Führe kurzen Warmup-Lauf durch...")
     _ = pipe(
         prompt=prompt,
-        width=512,
-        height=512,
-        num_inference_steps=2,
-        guidance_scale=1.0,
+        width=384,
+        height=384,
+        num_inference_steps=1,
+        guidance_scale=0.0,
         generator=torch.Generator("cpu").manual_seed(42),
     )
 
@@ -59,46 +62,52 @@ def run_benchmark():
     for cfg in configs:
         w, h, steps = cfg["width"], cfg["height"], cfg["steps"]
         megapixels = round((w * h) / 1_000_000, 3)
-        print(f"Teste {w}x{h} px ({megapixels} MP) mit {steps} Steps...")
+        print(f"Teste {w}x{h} px ({megapixels} MP) mit {steps} Step(s)...")
 
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        torch.cuda.synchronize()
+        if device == "cuda":
+            torch.cuda.synchronize()
 
         start_time = time.perf_counter()
-        _ = pipe(
+        image = pipe(
             prompt=prompt,
             width=w,
             height=h,
             num_inference_steps=steps,
-            guidance_scale=1.0,
+            guidance_scale=0.0,  # SD-Turbo arbeitet ohne Classifier-Free Guidance
             generator=torch.Generator("cpu").manual_seed(42),
-        )
-        torch.cuda.synchronize()
-        duration = time.perf_counter() - start_time
+        ).images[0]
 
-        peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3)
-        energy_wh = estimate_energy_wh(duration)
+        if device == "cuda":
+            torch.cuda.synchronize()
+
+        duration = time.perf_counter() - start_time
+        ram_gb = process.memory_info().rss / (1024**3)
+        energy_wh = estimate_energy_wh(duration, tdp_watts)
+
+        # Generiertes Bild speichern, um Qualität vs. Rechenzeit zu dokumentieren
+        img_filename = f"results/samples/sample_{w}x{h}_steps{steps}.png"
+        image.save(img_filename)
 
         results.append(
             {
-                "gpu": gpu_name,
+                "hardware": hw_name,
+                "device": device,
                 "model": model_id,
                 "resolution": f"{w}x{h}",
                 "megapixels": megapixels,
                 "steps": steps,
-                "latency_sec": round(duration, 3),
-                "sec_per_megapixel": round(duration / megapixels, 3),
-                "peak_vram_gb": round(peak_vram_gb, 2),
+                "latency_sec": round(duration, 2),
+                "sec_per_megapixel": round(duration / megapixels, 2),
+                "process_ram_gb": round(ram_gb, 2),
                 "est_energy_wh": round(energy_wh, 4),
             }
         )
 
-    os.makedirs("results", exist_ok=True)
-    output_path = "results/benchmark_results.csv"
+    output_csv = "results/benchmark_results.csv"
     df = pd.DataFrame(results)
-    df.to_csv(output_path, index=False)
-    print(f"\nFertig! Ergebnisse gespeichert unter: {output_path}")
+    df.to_csv(output_csv, index=False)
+
+    print(f"\nBenchmark abgeschlossen! Tabelle gespeichert unter: {output_csv}")
     print(df.to_string(index=False))
 
 
